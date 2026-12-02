@@ -6,6 +6,13 @@ let settings: AppSettings = {
   manualUrl: '',
   manualToken: '',
   version: '0.2.0-dev',
+  autoVideo: true,
+  autoMasks: false,
+  autoPreviews: true,
+  captureFormat: 'jpeg',
+  videoEncoder: 'auto',
+  ffmpegAvailable: true,
+  ffmpegCommand: 'ffmpeg -framerate 30 -start_number 0 -i frame_%05d.jpg -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -bf 0 -r 30 -movflags +faststart out.mp4',
 }
 
 const progressCbs = new Set<(p: GenerateProgress) => void>()
@@ -101,6 +108,28 @@ export async function setCapturesRoot(path: string): Promise<AppSettings> {
 
 export async function setManual(url: string, token: string): Promise<AppSettings> {
   settings = { ...settings, manualUrl: url, manualToken: token }
+  return settings
+}
+
+export async function setAutoOutputs(video: boolean, masks: boolean, previews: boolean): Promise<AppSettings> {
+  settings = { ...settings, autoVideo: video, autoMasks: masks, autoPreviews: previews }
+  return settings
+}
+
+export async function setCaptureFormat(format: 'jpeg' | 'png'): Promise<AppSettings> {
+  settings = { ...settings, captureFormat: format }
+  return settings
+}
+
+export async function setVideoEncoder(mode: 'auto' | 'lossless'): Promise<AppSettings> {
+  settings = {
+    ...settings,
+    videoEncoder: mode,
+    ffmpegCommand:
+      mode === 'lossless'
+        ? 'ffmpeg -framerate 30 -start_number 0 -i frame_%05d.png -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264rgb -crf 0 -preset ultrafast -pix_fmt rgb24 -bf 0 -r 30 -movflags +faststart out.mp4'
+        : 'ffmpeg -framerate 30 -start_number 0 -i frame_%05d.jpg -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -bf 0 -r 30 -movflags +faststart out.mp4',
+  }
   return settings
 }
 

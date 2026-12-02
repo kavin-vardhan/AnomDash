@@ -44,6 +44,24 @@ fn set_manual_connection(app: AppHandle, state: State<'_, AppState>, url: String
 }
 
 #[tauri::command]
+fn set_auto_outputs(app: AppHandle, state: State<'_, AppState>, video: bool, masks: bool, previews: bool) -> PublicSettings {
+    state.settings.set_auto_outputs(video, masks, previews);
+    state.settings.public(&version(&app))
+}
+
+#[tauri::command]
+fn set_capture_format(app: AppHandle, state: State<'_, AppState>, format: String) -> PublicSettings {
+    state.settings.set_capture_format(&format);
+    state.settings.public(&version(&app))
+}
+
+#[tauri::command]
+fn set_video_encoder(app: AppHandle, state: State<'_, AppState>, mode: String) -> PublicSettings {
+    state.settings.set_video_encoder(&mode);
+    state.settings.public(&version(&app))
+}
+
+#[tauri::command]
 async fn pick_folder(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
     let start = state.settings.get().captures_root;
     let mut dialog = app.dialog().file().set_title("Choose where captures are saved");
@@ -70,9 +88,10 @@ async fn list_sessions(app: AppHandle, state: State<'_, AppState>) -> Result<Vec
 }
 
 #[tauri::command]
-fn generate(app: AppHandle, req: generate::GenerateRequest) -> Result<(), String> {
+fn generate(app: AppHandle, state: State<'_, AppState>, req: generate::GenerateRequest) -> Result<(), String> {
     let handle = app.clone();
-    generate::run(req, move |p| {
+    let quality = video::VideoQuality::from_setting(&state.settings.get().video_encoder);
+    generate::enqueue(req, quality, false, move |p| {
         let _ = handle.emit("generate-progress", p);
     });
     Ok(())
@@ -109,9 +128,23 @@ fn start_finalizer(app: AppHandle, settings: Arc<SettingsStore>) {
     std::thread::spawn(move || loop {
         let s = settings.get();
         let root = PathBuf::from(&s.captures_root);
-        if root.is_dir() && !generate::BUSY.load(std::sync::atomic::Ordering::SeqCst) {
-            if sessions::finalize_all(&root, s.first_run_ms) {
+        if root.is_dir() {
+            let newly = sessions::finalize_all(&root, s.first_run_ms);
+            if !newly.is_empty() {
                 let _ = app.emit("sessions-changed", ());
+                if s.auto_video || s.auto_masks || s.auto_previews {
+                    let req = generate::GenerateRequest {
+                        sessions: newly.iter().map(|p| p.to_string_lossy().to_string()).collect(),
+                        video: s.auto_video,
+                        masks: s.auto_masks,
+                        previews: s.auto_previews,
+                    };
+                    let quality = video::VideoQuality::from_setting(&s.video_encoder);
+                    let handle = app.clone();
+                    generate::enqueue(req, quality, true, move |p| {
+                        let _ = handle.emit("generate-progress", p);
+                    });
+                }
             }
         }
         std::thread::sleep(Duration::from_secs(3));
@@ -136,6 +169,9 @@ pub fn run() {
             get_settings,
             set_captures_root,
             set_manual_connection,
+            set_auto_outputs,
+            set_capture_format,
+            set_video_encoder,
             pick_folder,
             discover_game,
             list_sessions,

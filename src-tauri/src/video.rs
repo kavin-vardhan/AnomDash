@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
-use std::io::Cursor;
+use std::io::{BufRead, BufReader, Cursor};
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::process::CommandExt;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
@@ -33,10 +35,27 @@ use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoQuality {
+    VisuallyLossless,
+    Lossless,
+}
+
+impl VideoQuality {
+    pub fn from_setting(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("lossless") {
+            VideoQuality::Lossless
+        } else {
+            VideoQuality::VisuallyLossless
+        }
+    }
+}
+
 pub struct VideoJob {
     pub frames_dir: std::path::PathBuf,
     pub out_path: std::path::PathBuf,
     pub fps: f64,
+    pub quality: VideoQuality,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -49,6 +68,40 @@ pub struct VideoReport {
     pub encoded_height: u32,
     pub fps: f64,
     pub bytes: u64,
+    pub encoder: String,
+}
+
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+pub fn find_ffmpeg() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let local = dir.join("ffmpeg.exe");
+            if local.is_file() {
+                return Some(local);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join("ffmpeg.exe");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn ffmpeg_command_summary(quality: VideoQuality) -> String {
+    match quality {
+        VideoQuality::VisuallyLossless => {
+            "ffmpeg -framerate 30 -start_number 0 -i frame_%05d.jpg -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264 -crf 15 -preset medium -pix_fmt yuv420p -bf 0 -r 30 -movflags +faststart out.mp4".to_string()
+        }
+        VideoQuality::Lossless => {
+            "ffmpeg -framerate 30 -start_number 0 -i frame_%05d.png -vf pad=ceil(iw/2)*2:ceil(ih/2)*2 -c:v libx264rgb -crf 0 -preset ultrafast -pix_fmt rgb24 -bf 0 -r 30 -movflags +faststart out.mp4".to_string()
+        }
+    }
 }
 
 const CANCELLED: &str = "cancelled";
@@ -90,7 +143,13 @@ pub fn encode_mp4(
     }
     let paths = OutputPaths::prepare(&job.out_path)?;
     progress(0, total);
-    let outcome = encode_with_media_foundation(&frames, total, rate, &paths, progress, cancel);
+    let outcome = if let Some(ffmpeg) = find_ffmpeg() {
+        encode_with_ffmpeg(&ffmpeg, &job.frames_dir, &frames, total, rate, job.quality, &paths, progress, cancel)
+    } else if job.quality == VideoQuality::Lossless {
+        Err("Lossless (CRF 0) encoding requires ffmpeg.exe on PATH or beside AnomalyDashboard.exe.".to_string())
+    } else {
+        encode_with_media_foundation(&frames, total, rate, &paths, progress, cancel)
+    };
     match outcome {
         Ok(mut report) => {
             if let Err(e) = paths.publish() {
@@ -828,8 +887,8 @@ fn configure_type(
 }
 
 fn bitrate(geometry: &Geometry, rate: FrameRate) -> u32 {
-    let bits = geometry.enc_width as f64 * geometry.enc_height as f64 * rate.as_f64() * 0.12;
-    bits.clamp(2_000_000.0, 40_000_000.0).round() as u32
+    let bits = geometry.enc_width as f64 * geometry.enc_height as f64 * rate.as_f64() * 0.45;
+    bits.clamp(8_000_000.0, 40_000_000.0).round() as u32
 }
 
 struct Encoder {
@@ -1060,5 +1119,316 @@ fn write_video(
         encoded_height: geometry.enc_height,
         fps: rate.as_f64(),
         bytes: 0,
+        encoder: "windows-mf-h264".to_string(),
     })
+}
+
+fn format_fps(rate: FrameRate) -> String {
+    let f = rate.as_f64();
+    if (f - f.round()).abs() < 1e-6 {
+        format!("{}", f.round() as u32)
+    } else {
+        format!("{:.3}", f)
+    }
+}
+
+fn contiguous_sequence_ext(frames: &[(u32, PathBuf)], total: u32) -> Option<String> {
+    if frames.len() != total as usize {
+        return None;
+    }
+    let first_ext = frames.first()?.1.extension()?.to_str()?.to_string();
+    let first_lower = first_ext.to_ascii_lowercase();
+    for (idx, (frame_no, path)) in frames.iter().enumerate() {
+        if *frame_no != idx as u32 {
+            return None;
+        }
+        let ext = path.extension()?.to_str()?;
+        if !ext.eq_ignore_ascii_case(&first_lower) {
+            return None;
+        }
+        let expected_name = format!("frame_{:05}.{}", idx, ext);
+        if path.file_name()?.to_str()? != expected_name {
+            return None;
+        }
+    }
+    Some(first_ext)
+}
+
+fn concat_escape(p: &Path) -> String {
+    display_path(p).replace('\\', "/").replace('\'', "'\\''")
+}
+
+struct TempFileGuard(Option<PathBuf>);
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = fs::remove_file(p);
+        }
+    }
+}
+
+fn build_ffmpeg_args(
+    frames_dir: &Path,
+    frames: &[(u32, PathBuf)],
+    total: u32,
+    rate: FrameRate,
+    quality: VideoQuality,
+    temp_out: &Path,
+    concat_path: Option<&Path>,
+) -> Result<(Vec<String>, u32), String> {
+    let fps_str = format_fps(rate);
+    let mut args = vec![
+        "-y".to_string(),
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+    ];
+    let mut filled_gaps = 0u32;
+    if let Some(ext) = contiguous_sequence_ext(frames, total) {
+        let pattern = display_path(&frames_dir.join(format!("frame_%05d.{ext}"))).replace('\\', "/");
+        args.extend([
+            "-framerate".to_string(),
+            fps_str.clone(),
+            "-start_number".to_string(),
+            "0".to_string(),
+            "-i".to_string(),
+            pattern,
+        ]);
+    } else {
+        let list_path = concat_path.ok_or_else(|| "Missing concat list path".to_string())?;
+        let mut by_idx: HashMap<u32, &PathBuf> = HashMap::with_capacity(frames.len());
+        for (i, p) in frames {
+            by_idx.insert(*i, p);
+        }
+        let mut last_path = &frames[0].1;
+        let frame_dur = 1.0 / rate.as_f64();
+        let mut body = String::new();
+        for i in 0..total {
+            if let Some(p) = by_idx.get(&i) {
+                last_path = *p;
+            } else {
+                filled_gaps += 1;
+            }
+            body.push_str(&format!("file '{}'\n", concat_escape(last_path)));
+            body.push_str(&format!("duration {:.9}\n", frame_dur));
+        }
+        body.push_str(&format!("file '{}'\n", concat_escape(last_path)));
+        fs::write(list_path, body).map_err(|e| format!("Cannot write frame list for ffmpeg: {e}"))?;
+        args.extend([
+            "-f".to_string(),
+            "concat".to_string(),
+            "-safe".to_string(),
+            "0".to_string(),
+            "-i".to_string(),
+            display_path(list_path),
+        ]);
+    }
+    args.extend([
+        "-vf".to_string(),
+        "pad=ceil(iw/2)*2:ceil(ih/2)*2".to_string(),
+    ]);
+    match quality {
+        VideoQuality::VisuallyLossless => {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264".to_string(),
+                "-crf".to_string(),
+                "15".to_string(),
+                "-preset".to_string(),
+                "medium".to_string(),
+                "-pix_fmt".to_string(),
+                "yuv420p".to_string(),
+            ]);
+        }
+        VideoQuality::Lossless => {
+            args.extend([
+                "-c:v".to_string(),
+                "libx264rgb".to_string(),
+                "-crf".to_string(),
+                "0".to_string(),
+                "-preset".to_string(),
+                "ultrafast".to_string(),
+                "-pix_fmt".to_string(),
+                "rgb24".to_string(),
+            ]);
+        }
+    }
+    args.extend([
+        "-bf".to_string(),
+        "0".to_string(),
+        "-r".to_string(),
+        fps_str,
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        "-f".to_string(),
+        "mp4".to_string(),
+        display_path(temp_out),
+    ]);
+    Ok((args, filled_gaps))
+}
+
+fn encode_with_ffmpeg(
+    ffmpeg: &Path,
+    frames_dir: &Path,
+    frames: &[(u32, PathBuf)],
+    total: u32,
+    rate: FrameRate,
+    quality: VideoQuality,
+    paths: &OutputPaths,
+    progress: &(dyn Fn(u32, u32) + Sync),
+    cancel: &AtomicBool,
+) -> Result<VideoReport, String> {
+    let (_, image) = find_reference(frames, cancel)?;
+    let geometry = Geometry::new(image.width(), image.height());
+    let mut concat_name = paths.temp_path.file_name().unwrap_or_default().to_os_string();
+    concat_name.push(".concat.txt");
+    let concat_path = paths.temp_path.with_file_name(concat_name);
+    let _concat_guard = TempFileGuard(Some(concat_path.clone()));
+
+    let (args, filled_gaps) = build_ffmpeg_args(
+        frames_dir,
+        frames,
+        total,
+        rate,
+        quality,
+        &paths.temp_path,
+        Some(&concat_path),
+    )?;
+
+    let mut child = Command::new(ffmpeg)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Failed to start ffmpeg: {e}"))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (tx, rx) = mpsc::channel::<u32>();
+    let out_thread = std::thread::spawn(move || {
+        if let Some(out) = stdout {
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                if let Some(val) = line.strip_prefix("frame=") {
+                    if let Ok(n) = val.trim().parse::<u32>() {
+                        let _ = tx.send(n);
+                    }
+                }
+            }
+        }
+    });
+    let err_thread = std::thread::spawn(move || -> String {
+        let mut s = String::new();
+        if let Some(err) = stderr {
+            let mut reader = BufReader::new(err);
+            let _ = std::io::Read::read_to_string(&mut reader, &mut s);
+        }
+        s
+    });
+
+    let mut last_reported = 0u32;
+    let status = loop {
+        while let Ok(n) = rx.try_recv() {
+            let clamped = n.min(total);
+            if clamped > last_reported {
+                last_reported = clamped;
+                progress(clamped, total);
+            }
+        }
+        if cancel.load(Ordering::SeqCst) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            let _ = err_thread.join();
+            return Err(CANCELLED.to_string());
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => std::thread::sleep(Duration::from_millis(35)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = out_thread.join();
+                let _ = err_thread.join();
+                return Err(format!("ffmpeg failed: {e}"));
+            }
+        }
+    };
+    let _ = out_thread.join();
+    let err_text = err_thread.join().unwrap_or_default();
+
+    if !status.success() {
+        let tail = err_text
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("unknown error");
+        return Err(format!("ffmpeg exited with status {}: {}", status, tail));
+    }
+
+    let encoder = match quality {
+        VideoQuality::VisuallyLossless => "ffmpeg-libx264-crf15".to_string(),
+        VideoQuality::Lossless => "ffmpeg-libx264rgb-crf0".to_string(),
+    };
+
+    Ok(VideoReport {
+        frames: total,
+        filled_gaps,
+        width: geometry.width,
+        height: geometry.height,
+        encoded_width: geometry.enc_width,
+        encoded_height: geometry.enc_height,
+        fps: rate.as_f64(),
+        bytes: 0,
+        encoder,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quality_setting_parses() {
+        assert_eq!(VideoQuality::from_setting("lossless"), VideoQuality::Lossless);
+        assert_eq!(VideoQuality::from_setting("auto"), VideoQuality::VisuallyLossless);
+        assert_eq!(VideoQuality::from_setting(""), VideoQuality::VisuallyLossless);
+    }
+
+    #[test]
+    fn ffmpeg_args_visually_lossless_and_lossless() {
+        let dir = PathBuf::from(r"C:\cap\Actual_Frames");
+        let frames = vec![
+            (0u32, dir.join("frame_00000.jpg")),
+            (1u32, dir.join("frame_00001.jpg")),
+        ];
+        let rate = FrameRate::from_fps(30.0).unwrap();
+        let out = PathBuf::from(r"C:\cap\Video_Clip\s.mp4.part");
+        let (vl, gaps) = build_ffmpeg_args(&dir, &frames, 2, rate, VideoQuality::VisuallyLossless, &out, None).unwrap();
+        assert_eq!(gaps, 0);
+        assert!(vl.contains(&"-crf".to_string()));
+        assert!(vl.contains(&"15".to_string()));
+        assert!(vl.contains(&"libx264".to_string()));
+        assert!(vl.contains(&"-bf".to_string()));
+        assert!(vl.contains(&"-r".to_string()));
+        assert!(vl.contains(&"30".to_string()));
+
+        let (ll, gaps2) = build_ffmpeg_args(&dir, &frames, 2, rate, VideoQuality::Lossless, &out, None).unwrap();
+        assert_eq!(gaps2, 0);
+        assert!(ll.contains(&"libx264rgb".to_string()));
+        assert!(ll.contains(&"0".to_string()));
+        assert!(ll.contains(&"rgb24".to_string()));
+    }
+
+    #[test]
+    fn mf_bitrate_raised_for_high_quality() {
+        let g = Geometry::new(1920, 1080);
+        let r = FrameRate::from_fps(30.0).unwrap();
+        let bps = bitrate(&g, r);
+        assert!(bps >= 25_000_000 && bps <= 40_000_000);
+    }
 }

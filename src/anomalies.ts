@@ -9,7 +9,7 @@ const KNOWN: Record<string, AnomalyMeta> = {
   missing_object: { name: 'Missing object', blurb: 'An object vanishes for the whole burst.', color: '#5B6B82' },
   missing_texture: { name: 'Missing texture', blurb: 'Material replaced by a checker pattern.', color: '#1F8A7E' },
   corrupted_texture: { name: 'Corrupted texture', blurb: 'Material replaced by solid magenta.', color: '#D6338A' },
-  lod_popping: { name: 'LOD popping', blurb: 'Object flips to a low-detail version.', color: '#E07A1F' },
+  lod_popping: { name: 'LOD popping', blurb: 'Object pops from low detail to high detail naturally.', color: '#E07A1F' },
   lod_corruption: { name: 'LOD corruption', blurb: 'Object uses a corrupted level of detail.', color: '#E07A1F' },
   camera_clipping: { name: 'Camera clipping', blurb: 'Near geometry is sliced away for the whole capture.', color: '#2D7FF9' },
   stuck_low_mip: { name: 'Blurry texture', blurb: 'A texture stays stuck at low resolution.', color: '#B07A12' },

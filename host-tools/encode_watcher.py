@@ -202,7 +202,7 @@ def encode_session(session_dir, ffmpeg):
 
     video = ann.get("video", {}) if isinstance(ann, dict) else {}
     try:
-        fps = float(video.get("fps", 30) or 30)
+        fps = float(video.get("target_fps", 30) or 30)
     except (TypeError, ValueError):
         fps = 30.0
     if fps <= 0:
@@ -221,29 +221,7 @@ def encode_session(session_dir, ffmpeg):
         return False
 
     fps_annotation = fps
-    fps_measured, detail = measured_wall_fps(session_dir, frames_dir, ext)
-    arbitration = {"annotation_fps": fps_annotation}
-    if fps_measured is None:
-        arbitration["cross_check"] = f"unavailable ({detail})"
-        log(f"note {name}: timebase cross-check unavailable ({detail}); encoding at annotation fps={fps_annotation}")
-    else:
-        arbitration["measured_fps"] = round(fps_measured, 3)
-        arbitration["estimator"] = detail["estimator"]
-        agrees = abs(fps_measured - fps_annotation) <= TIMEBASE_TOLERANCE * fps_annotation
-        if agrees:
-            arbitration["cross_check"] = "agrees"
-        elif has_honest_stamp(session_dir):
-            arbitration["cross_check"] = "disagrees; stamp wins (m33+ gated stamp)"
-            log(f"note {name}: timebase cross-check disagrees (annotation fps={fps_annotation} vs "
-                f"{detail['estimator']} measured {fps_measured:.3f} over {detail['intervals']} intervals) "
-                f"but this session carries an m33+ gated stamp, so the stamp WINS; encoding at {fps_annotation}. "
-                f"Investigate the capture, not the video.")
-        else:
-            fps = round(fps_measured, 3)
-            arbitration["cross_check"] = "disagrees; measured wins (pre-m33 stamp)"
-            log(f"TIMEBASE MISMATCH {name}: annotation fps={fps_annotation} vs {detail['estimator']} measured "
-                f"wall fps={fps_measured:.3f} over {detail['intervals']} intervals -> encoding at {fps} "
-                f"(wall-true; pre-m33 session, stamp not gated)")
+    arbitration = {"target_fps": fps_annotation, "cross_check": "fixed_target_fps"}
 
     out_path = os.path.join(session_dir, os.path.normpath(video_rel))
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
@@ -256,7 +234,12 @@ def encode_session(session_dir, ffmpeg):
         "-i", input_pattern,
         "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
         "-c:v", "libx264",
+        "-crf", "15",
+        "-preset", "medium",
         "-pix_fmt", "yuv420p",
+        "-bf", "0",
+        "-r", str(fps),
+        "-movflags", "+faststart",
         out_path,
     ]
     try:

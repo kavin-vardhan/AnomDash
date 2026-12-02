@@ -180,8 +180,13 @@ export class AnomalyClient {
         this.send({ type: 'list_anomalies' })
         break
       case 'error':
-        if (msg?.code === 'bad_token' && s.conn === 'authenticating') {
-          this.failAuth('token rejected by server')
+        if (msg?.code === 'bad_token') {
+          if (s.conn === 'authenticating') {
+            this.failAuth('token rejected by server')
+          }
+        } else {
+          s.clearOptimistic('capture.running')
+          s.setServerError(String(msg?.code ?? 'error'), String(msg?.message ?? 'The game refused the request.'))
         }
         break
       case 'snapshot': {

@@ -147,6 +147,16 @@ describe('auth failure', () => {
     ws.serverJson({ type: 'error', code: 'bad_token' })
     expect(useStore.getState().conn).toBe('connected')
   })
+
+  it('a capture_refused error clears optimistic running state and surfaces lastServerError', () => {
+    const c = new AnomalyClient()
+    const ws = openAndWelcome(c)
+    useStore.getState().setOptimistic('capture.running', true)
+    ws.serverJson({ type: 'error', code: 'capture_refused', message: 'format rejected' })
+    expect(useStore.getState().conn).toBe('connected')
+    expect(useStore.getState().optimistic['capture.running']).toBeUndefined()
+    expect(useStore.getState().lastServerError).toMatchObject({ code: 'capture_refused', message: 'format rejected' })
+  })
 })
 
 describe('reconnect races', () => {
