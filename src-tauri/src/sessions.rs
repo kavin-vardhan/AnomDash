@@ -185,10 +185,18 @@ pub fn video_spec(session: &Path) -> VideoSpec {
         .filter(|f| *f >= 1.0 && *f <= 240.0 && f.is_finite())
         .map(|f| (f * 1000.0).round() / 1000.0)
         .unwrap_or(30.0);
-    let frames_rel = video.and_then(|v| v.get("frames_dir")).and_then(|x| x.as_str()).unwrap_or("Actual_Frames").to_string();
+    let frames_rel = video
+        .and_then(|v| v.get("frames_dir"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Actual_Frames")
+        .to_string();
     let video_rel = video
         .and_then(|v| v.get("path"))
         .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("Video_Clip/{id}.mp4"));
     VideoSpec {
@@ -493,4 +501,33 @@ pub fn release_masks(session: &Path) -> Result<u32, String> {
 
 pub fn preview_dir(session: &Path) -> PathBuf {
     session.join(PREVIEW_DIR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_spec_handles_empty_path_and_uses_target_fps() {
+        let dir = std::env::temp_dir().join(format!("anomdash_test_session_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let ann = r#"{
+            "session_id": "session_europa_test",
+            "video": {
+                "path": "",
+                "frames_dir": "Actual_Frames",
+                "fps": 10.4,
+                "target_fps": 30,
+                "total_frames": 100
+            }
+        }"#;
+        fs::write(dir.join("annotation.json"), ann).unwrap();
+        let spec = video_spec(&dir);
+        let id = dir.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(spec.fps, 30.0);
+        assert_eq!(spec.frames_dir, dir.join("Actual_Frames"));
+        assert_eq!(spec.out_path, dir.join(format!("Video_Clip\\{id}.mp4")));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
