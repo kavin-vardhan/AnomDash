@@ -208,8 +208,8 @@ def encode_session(session_dir, ffmpeg):
     if fps <= 0:
         fps = 30.0
     fps = round(fps, 3)
-    frames_rel = video.get("frames_dir", FRAMES_SUBDIR)
-    video_rel = video.get("path", f"Video_Clip/{name}.mp4")
+    frames_rel = (video.get("frames_dir") or "").strip() or FRAMES_SUBDIR
+    video_rel = (video.get("path") or "").strip() or f"Video_Clip/{name}.mp4"
 
     frames_dir = os.path.join(session_dir, frames_rel)
     if not os.path.isdir(frames_dir):
