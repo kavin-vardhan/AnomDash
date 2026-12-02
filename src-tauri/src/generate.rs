@@ -65,6 +65,14 @@ impl Throttle {
     }
 }
 
+struct BusyGuard;
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        BUSY.store(false, Ordering::SeqCst);
+    }
+}
+
 pub fn enqueue(
     req: GenerateRequest,
     quality: video::VideoQuality,
@@ -75,7 +83,7 @@ pub fn enqueue(
         return;
     }
     {
-        let mut q = queue().lock().unwrap();
+        let mut q = queue().lock().unwrap_or_else(|e| e.into_inner());
         for s in &req.sessions {
             emit(p(s, "all", "queued", 0, 0, if auto { "Auto-generating…" } else { "Waiting" }));
             q.push_back(QueuedTask {
@@ -93,12 +101,14 @@ pub fn enqueue(
     }
     CANCEL.store(false, Ordering::SeqCst);
     std::thread::spawn(move || {
+        let mut guard = Some(BusyGuard);
         loop {
-            let next = { queue().lock().unwrap().pop_front() };
+            let next = { queue().lock().unwrap_or_else(|e| e.into_inner()).pop_front() };
             let Some(task) = next else {
-                BUSY.store(false, Ordering::SeqCst);
-                let more = { !queue().lock().unwrap().is_empty() };
+                drop(guard.take());
+                let more = { !queue().lock().unwrap_or_else(|e| e.into_inner()).is_empty() };
                 if more && !BUSY.swap(true, Ordering::SeqCst) {
+                    guard = Some(BusyGuard);
                     continue;
                 }
                 emit(p("*", "all", "done", 0, 0, "Finished"));
@@ -141,17 +151,20 @@ pub fn enqueue(
                     fps: spec.fps,
                     quality: task.quality,
                 };
-                match video::encode_mp4(&job, &progress, &CANCEL) {
-                    Ok(r) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| video::encode_mp4(&job, &progress, &CANCEL))) {
+                    Ok(Ok(r)) => {
                         notes.push(format!("video {} frames", r.frames));
                         let mut st = sessions::read_state(&session);
                         st.video = serde_json::to_value(&r).ok();
                         let _ = sessions::write_state(&session, &st);
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         if e != "cancelled" {
                             errors.push(format!("Video: {e}"));
                         }
+                    }
+                    Err(_) => {
+                        errors.push("Video: unexpected encoder error".to_string());
                     }
                 }
             }
@@ -166,17 +179,20 @@ pub fn enqueue(
                     }
                 };
                 emit(p(s, "previews", "running", 0, 0, "Drawing labelled previews"));
-                match overlay::render_outlines(&session, &sessions::preview_dir(&session), &progress, &CANCEL) {
-                    Ok(r) => {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlay::render_outlines(&session, &sessions::preview_dir(&session), &progress, &CANCEL))) {
+                    Ok(Ok(r)) => {
                         notes.push(format!("{} previews", r.images_written));
                         let mut st = sessions::read_state(&session);
                         st.previews = serde_json::to_value(&r).ok();
                         let _ = sessions::write_state(&session, &st);
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         if e != "cancelled" {
                             errors.push(format!("Previews: {e}"));
                         }
+                    }
+                    Err(_) => {
+                        errors.push("Previews: unexpected preview error".to_string());
                     }
                 }
             }
@@ -190,4 +206,59 @@ pub fn enqueue(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn sequential_auto_generate_runs_three_times() {
+        let base = std::env::temp_dir().join(format!("anomdash_gen3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let events = Arc::new(Mutex::new(Vec::<Progress>::new()));
+        for run in 0..3u32 {
+            let sess = base.join(format!("session_test_{run}"));
+            let frames = sess.join("Actual_Frames");
+            fs::create_dir_all(&frames).unwrap();
+            for i in 0..4u32 {
+                let mut img = image::RgbImage::new(64, 64);
+                for px in img.pixels_mut() {
+                    *px = image::Rgb([(run * 50 + i * 20) as u8, 120, 200]);
+                }
+                img.save(frames.join(format!("frame_{i:05}.jpg"))).unwrap();
+            }
+            fs::write(
+                sess.join("annotation.json"),
+                r#"{"session_id":"s","video":{"path":"","frames_dir":"Actual_Frames","fps":10,"target_fps":30,"total_frames":4},"anomalies":[]}"#,
+            )
+            .unwrap();
+            fs::write(sess.join("labels.jsonl"), "").unwrap();
+            let ev = events.clone();
+            enqueue(
+                GenerateRequest {
+                    sessions: vec![sess.to_string_lossy().to_string()],
+                    video: true,
+                    masks: false,
+                    previews: true,
+                },
+                video::VideoQuality::VisuallyLossless,
+                true,
+                move |pr| {
+                    ev.lock().unwrap().push(pr);
+                },
+            );
+            let start = Instant::now();
+            while BUSY.load(Ordering::SeqCst) {
+                assert!(start.elapsed() < Duration::from_secs(30), "worker hung on run {run}");
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            let mp4 = sess.join(format!("Video_Clip\\session_test_{run}.mp4"));
+            assert!(mp4.is_file(), "missing mp4 on run {run}: {:?}", events.lock().unwrap());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }
