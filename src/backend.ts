@@ -21,6 +21,13 @@ export interface AppSettings {
   manualUrl: string
   manualToken: string
   version: string
+  autoVideo: boolean
+  autoMasks: boolean
+  autoPreviews: boolean
+  captureFormat: 'jpeg' | 'png'
+  videoEncoder: 'auto' | 'lossless'
+  ffmpegAvailable: boolean
+  ffmpegCommand: string
 }
 
 export interface EventRun {
@@ -113,6 +120,18 @@ export const backend = {
   async setManual(url: string, token: string): Promise<AppSettings> {
     if (inTauri) return tauriInvoke<AppSettings>('set_manual_connection', { url, token })
     return (await m()).setManual(url, token)
+  },
+  async setAutoOutputs(video: boolean, masks: boolean, previews: boolean): Promise<AppSettings> {
+    if (inTauri) return tauriInvoke<AppSettings>('set_auto_outputs', { video, masks, previews })
+    return (await m()).setAutoOutputs(video, masks, previews)
+  },
+  async setCaptureFormat(format: 'jpeg' | 'png'): Promise<AppSettings> {
+    if (inTauri) return tauriInvoke<AppSettings>('set_capture_format', { format })
+    return (await m()).setCaptureFormat(format)
+  },
+  async setVideoEncoder(mode: 'auto' | 'lossless'): Promise<AppSettings> {
+    if (inTauri) return tauriInvoke<AppSettings>('set_video_encoder', { mode })
+    return (await m()).setVideoEncoder(mode)
   },
   async pickFolder(): Promise<string | null> {
     if (inTauri) return tauriInvoke<string | null>('pick_folder')

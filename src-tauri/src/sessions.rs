@@ -180,9 +180,9 @@ pub fn video_spec(session: &Path) -> VideoSpec {
     let ann = read_json(&session.join("annotation.json"));
     let video = ann.as_ref().and_then(|a| a.get("video"));
     let fps = video
-        .and_then(|v| v.get("fps"))
+        .and_then(|v| v.get("target_fps"))
         .and_then(|f| f.as_f64())
-        .filter(|f| *f > 0.0 && f.is_finite())
+        .filter(|f| *f >= 1.0 && *f <= 240.0 && f.is_finite())
         .map(|f| (f * 1000.0).round() / 1000.0)
         .unwrap_or(30.0);
     let frames_rel = video.and_then(|v| v.get("frames_dir")).and_then(|x| x.as_str()).unwrap_or("Actual_Frames").to_string();
@@ -440,8 +440,8 @@ pub fn finalize(session: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
-pub fn finalize_all(root: &Path, first_run_ms: i64) -> bool {
-    let mut changed = false;
+pub fn finalize_all(root: &Path, first_run_ms: i64) -> Vec<PathBuf> {
+    let mut newly = Vec::new();
     if let Ok(rd) = fs::read_dir(root) {
         for p in rd.filter_map(|e| e.ok()).map(|e| e.path()) {
             if !is_session_dir(&p) || !eligible(&p, first_run_ms) {
@@ -451,11 +451,16 @@ pub fn finalize_all(root: &Path, first_run_ms: i64) -> bool {
                 continue;
             }
             if let Ok(true) = finalize(&p) {
-                changed = true;
+                newly.push(p);
             }
         }
     }
-    changed
+    newly
+}
+
+pub fn has_pending_masks(session: &Path) -> bool {
+    let pending = state_dir(session).join(PENDING_DIR);
+    pending.join(MASK_DIR).is_dir() || pending.join(MASK_MAP).is_file() || session.join(MASK_DIR).is_dir()
 }
 
 pub fn release_masks(session: &Path) -> Result<u32, String> {

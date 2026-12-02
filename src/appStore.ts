@@ -56,7 +56,7 @@ interface AppState {
 }
 
 export const useApp = create<AppState>((set) => ({
-  form: { mode: 'auto', anomalyId: '', frames: '300', customLength: false, format: 'png', outputHeight: '', seed: '' },
+  form: { mode: 'auto', anomalyId: '', frames: '300', customLength: false, format: 'jpeg', outputHeight: '', seed: '' },
   setForm: (patch) => set((st) => ({ form: { ...st.form, ...patch } })),
   view: 'capture',
   settings: null,
@@ -64,13 +64,18 @@ export const useApp = create<AppState>((set) => ({
   sessions: [],
   sessionsLoaded: false,
   selected: {},
-  outputs: { video: true, masks: true, previews: false },
+  outputs: { video: true, masks: false, previews: true },
   generating: false,
   jobs: {},
   justSaved: null,
 
   setView: (v) => set({ view: v }),
-  setSettings: (s) => set({ settings: s }),
+  setSettings: (s) =>
+    set((st) => ({
+      settings: s,
+      form: { ...st.form, format: s.captureFormat === 'png' ? 'png' : 'jpeg' },
+      outputs: { video: s.autoVideo, masks: s.autoMasks, previews: s.autoPreviews },
+    })),
   setDiscovery: (d) => set({ discovery: d }),
   setSessions: (s) =>
     set((st) => {

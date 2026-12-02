@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Play, Square, ChevronDown, FolderOpen, RotateCcw, CheckCircle2, AlertTriangle, Crosshair, X, Shuffle } from 'lucide-react'
+import { Play, Square, ChevronDown, FolderOpen, RotateCcw, CheckCircle2, AlertTriangle, Crosshair, X, Shuffle, Loader2 } from 'lucide-react'
 import { useStore, useControlValue, useLive, HIDDEN_ANOMALY_IDS } from '../store'
 import { useApp } from '../appStore'
+import { backend } from '../backend'
 import { useTape } from '../recorder'
 import { client } from '../transport/AnomalyClient'
 import { anomalyMeta, sortAnomalyIds } from '../anomalies'
@@ -149,11 +150,19 @@ const sendCoverage = (pct: number) => client.setMinScreenCoverage(pct)
 function Advanced() {
   const form = useApp((s) => s.form)
   const setForm = useApp((s) => s.setForm)
+  const setSettings = useApp((s) => s.setSettings)
   const session = useStore((s) => s.snapshot?.session)
   const { connected, live } = useLive()
   const [open, setOpen] = useState(false)
   const hud = (which: 'selector' | 'auto', path: string, v: boolean) => {
     if (client.setHud(which, v)) useStore.getState().setOptimistic(path, v)
+  }
+  const changeFormat = async (v: 'jpeg' | 'png') => {
+    setForm({ format: v })
+    try {
+      setSettings(await backend.setCaptureFormat(v))
+    } catch {
+    }
   }
   const scopingShown = useControlValue<boolean>('session.viewportScoping', !!session?.viewportScoping)
   const selHud = useControlValue<boolean>('session.selectorHud', !!session?.selectorHud)
@@ -171,8 +180,8 @@ function Advanced() {
           <Segmented
             ariaLabel="Image format"
             value={form.format}
-            onChange={(v) => setForm({ format: v })}
-            options={[{ value: 'png', label: 'PNG · lossless' }, { value: 'jpeg', label: 'JPEG · smaller' }]}
+            onChange={(v) => { void changeFormat(v) }}
+            options={[{ value: 'jpeg', label: 'JPEG · default' }, { value: 'png', label: 'PNG · lossless' }]}
           />
           <div className="field-label">Saved image size</div>
           <select className="select" value={form.outputHeight} onChange={(e) => setForm({ outputHeight: e.target.value })}>
@@ -272,23 +281,67 @@ function Recording() {
 
 function Saved() {
   const last = useStore((s) => s.lastCaptureStopped)
+  const jobs = useApp((s) => s.jobs)
   const setView = useApp((s) => s.setView)
   const [hidden, setHidden] = useState<number | null>(null)
   if (!last || hidden === last.at) return null
-  const slow = typeof last.targetFps === 'number' && typeof last.stampedFps === 'number' && Math.abs(last.stampedFps - last.targetFps) > 0.0005
+  const jobEntry = Object.entries(jobs).find(([p]) => (last.runDir && p === last.runDir) || (last.sessionId && p.endsWith(last.sessionId)))
+  const job = jobEntry?.[1]
+  const pct = job && job.total > 0 ? Math.round((job.done / job.total) * 100) : 0
   return (
     <div className="saved">
       <CheckCircle2 size={20} />
       <div className="saved-text">
         <div className="saved-title">Capture saved · {last.frames} frames</div>
         <div className="saved-sub">{last.sessionId || 'New session'}</div>
-        {slow && <div className="saved-warn">The PC couldn’t hold {last.targetFps} fps, so the video is timed at {last.stampedFps?.toFixed(2)} fps and plays at true speed.</div>}
+        {job && job.state === 'running' && (
+          <div className="saved-job"><Loader2 size={13} className="spin" /> {job.message}{job.total > 0 ? ` · ${pct}%` : ''}</div>
+        )}
+        {job && job.state === 'queued' && <div className="saved-job"><Loader2 size={13} className="spin" /> {job.message}</div>}
+        {job && job.state === 'done' && <div className="saved-job done">Outputs ready · {job.message}</div>}
+        {job && job.state === 'error' && <div className="saved-warn">{job.message}</div>}
       </div>
       <div className="saved-actions">
         <Button variant="secondary" size="sm" onClick={() => setView('library')}>Open Library</Button>
         <button className="icon-btn" aria-label="Dismiss" onClick={() => setHidden(last.at)}><X size={15} /></button>
       </div>
     </div>
+  )
+}
+
+function AutoOutputs() {
+  const settings = useApp((s) => s.settings)
+  const setSettings = useApp((s) => s.setSettings)
+  const video = settings?.autoVideo ?? true
+  const previews = settings?.autoPreviews ?? true
+  const masks = settings?.autoMasks ?? false
+  const save = async (next: { video: boolean; masks: boolean; previews: boolean }) => {
+    try {
+      setSettings(await backend.setAutoOutputs(next.video, next.masks, next.previews))
+    } catch {
+    }
+  }
+  return (
+    <Section title="Auto-generate outputs" aside={<span className="muted">All future captures</span>}>
+      <Switch
+        label="Video (30 fps)"
+        hint="MP4 encoded automatically after capture finishes"
+        checked={video}
+        onChange={(v) => { void save({ video: v, masks, previews }) }}
+      />
+      <Switch
+        label="Preview frames"
+        hint="Copies of labelled frames with anomaly outlines"
+        checked={previews}
+        onChange={(v) => { void save({ video, masks, previews: v }) }}
+      />
+      <Switch
+        label="Target masks"
+        hint="Per-frame mask PNGs (off by default)"
+        checked={masks}
+        onChange={(v) => { void save({ video, masks: v, previews }) }}
+      />
+    </Section>
   )
 }
 
@@ -302,6 +355,8 @@ export function SetupPanel() {
   const settings = useApp((s) => s.settings)
   const setView = useApp((s) => s.setView)
   const setOptimistic = useStore((s) => s.setOptimistic)
+  const serverError = useStore((s) => s.lastServerError)
+  const clearServerError = useStore((s) => s.clearServerError)
   const { live } = useLive()
 
   const targeted = form.mode === 'targeted'
@@ -321,6 +376,7 @@ export function SetupPanel() {
   else if (customMissing) blocker = 'Enter a frame count'
 
   const start = () => {
+    clearServerError()
     const opts: Record<string, unknown> = { format: form.format }
     if (form.outputHeight) opts.outputHeight = Number(form.outputHeight)
     if (settings?.capturesRoot) opts.dir = settings.capturesRoot
@@ -371,6 +427,7 @@ export function SetupPanel() {
             </div>
           )}
         </Section>
+        <AutoOutputs />
         <Section title="Saves to">
           <button className="path-row" onClick={() => setView('settings')} title="Change in Settings">
             <FolderOpen size={16} />
@@ -381,6 +438,13 @@ export function SetupPanel() {
         <Advanced />
       </div>
       <div className="setup-foot">
+        {serverError && (
+          <div className="note err" role="alert">
+            <AlertTriangle size={15} />
+            <span className="grow">{serverError.message}</span>
+            <button className="icon-btn" aria-label="Dismiss error" onClick={clearServerError}><X size={14} /></button>
+          </div>
+        )}
         <Button variant="primary" size="lg" icon={<Play size={16} fill="currentColor" />} disabled={!!blocker} onClick={start}>
           Start capture
         </Button>

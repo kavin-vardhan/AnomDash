@@ -7,7 +7,7 @@ const PENDING_BACKSTOP_MS = 10000
 const ACTIVE_TTL = 3000
 const STALL_MS = 2000
 
-export const HIDDEN_ANOMALY_IDS = new Set(['lod_corruption', 'time_dilation', 'lighting_mismatch'])
+export const HIDDEN_ANOMALY_IDS = new Set(['lod_corruption', 'missing_object', 'time_dilation', 'lighting_mismatch'])
 
 function resolvePath(obj: unknown, path: string): unknown {
   return path.split('.').reduce<unknown>((o, k) => (o == null ? undefined : (o as Record<string, unknown>)[k]), obj)
@@ -74,6 +74,7 @@ interface AppState {
   wsUrl: string
   token: string
   lastError?: string
+  lastServerError: { code: string; message: string; at: number } | null
 
   snapshot: Snapshot | null
   catalog: CatalogEntry[]
@@ -100,7 +101,10 @@ interface AppState {
   selectActor: (name: string | null) => void
   toggleOverlay: (k: 'boxes' | 'labels' | 'active') => void
   pushEvent: (kind: string, text: string) => void
+  setServerError: (code: string, message: string) => void
+  clearServerError: () => void
   setOptimistic: (path: string, value: unknown) => void
+  clearOptimistic: (path: string) => void
   addPendingReverts: (ids: string[]) => void
   tick: () => void
   hardReset: () => void
@@ -111,6 +115,7 @@ export const useStore = create<AppState>((set, get) => ({
   everConnected: false,
   wsUrl: loadStored(WSURL_STORAGE_KEY, ''),
   token: loadStored(TOKEN_STORAGE_KEY, ''),
+  lastServerError: null,
   snapshot: null,
   catalog: [],
   frame: null,
@@ -171,6 +176,12 @@ export const useStore = create<AppState>((set, get) => ({
   selectActor: (name) => set({ selectedActor: name }),
   toggleOverlay: (k) => set((st) => ({ overlay: { ...st.overlay, [k]: !st.overlay[k] } })),
   pushEvent: (kind, text) => set((st) => ({ events: appendEvent(st.events, kind, text) })),
+  setServerError: (code, message) =>
+    set((st) => ({
+      lastServerError: { code, message, at: Date.now() },
+      events: appendEvent(st.events, 'system', `${code}: ${message}`),
+    })),
+  clearServerError: () => set({ lastServerError: null }),
 
   setOptimistic: (path, value) =>
     set((st) => ({
@@ -179,6 +190,13 @@ export const useStore = create<AppState>((set, get) => ({
         [path]: { value, baseline: resolvePath(st.snapshot, path), until: Date.now() + PENDING_BACKSTOP_MS },
       },
     })),
+  clearOptimistic: (path) =>
+    set((st) => {
+      if (!(path in st.optimistic)) return {}
+      const next = { ...st.optimistic }
+      delete next[path]
+      return { optimistic: next }
+    }),
   addPendingReverts: (ids) =>
     set((st) => {
       const have = new Set(st.pendingReverts.map((r) => r.id))

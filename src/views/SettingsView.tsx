@@ -1,9 +1,9 @@
 import { useState } from 'react'
-import { FolderOpen, FolderCog, PlugZap, RefreshCw, Info, ChevronDown } from 'lucide-react'
+import { FolderOpen, FolderCog, PlugZap, RefreshCw, Info, ChevronDown, Film, Copy } from 'lucide-react'
 import { useApp } from '../appStore'
 import { useStore } from '../store'
 import { backend } from '../backend'
-import { Button } from '../components/ui'
+import { Button, Segmented } from '../components/ui'
 import { reconnectNow } from '../connection'
 import { refreshSessions } from '../appInit'
 
@@ -43,6 +43,22 @@ export function SettingsView() {
     setSettings(s)
     setMsg(useIt ? 'Using the manual connection.' : 'Back to automatic connection.')
     reconnectNow()
+  }
+
+  const saveEncoder = async (mode: 'auto' | 'lossless') => {
+    const s = await backend.setVideoEncoder(mode)
+    setSettings(s)
+    setMsg(mode === 'lossless' ? 'Video encoding set to lossless (CRF 0).' : 'Video encoding set to visually lossless (CRF 15).')
+  }
+
+  const copyCommand = async () => {
+    if (!settings?.ffmpegCommand) return
+    try {
+      await navigator.clipboard.writeText(settings.ffmpegCommand)
+      setMsg('FFmpeg command copied.')
+    } catch {
+      setMsg('Select the command text to copy.')
+    }
   }
 
   const ep = discovery?.endpoint
@@ -103,14 +119,42 @@ export function SettingsView() {
           </div>
         </Card>
 
+        <Card icon={<Film size={18} />} title="Video encoding">
+          <p className="card-text">Videos are always encoded at 30 fps (normal game speed) with zero dropped frames and zero B-frames.</p>
+          <div className="field-label">Compression mode</div>
+          <Segmented
+            ariaLabel="Video encoding mode"
+            value={settings?.videoEncoder ?? 'auto'}
+            onChange={(v) => { void saveEncoder(v) }}
+            options={[
+              { value: 'auto', label: 'Visually lossless (CRF 15)' },
+              { value: 'lossless', label: 'Lossless RGB (CRF 0)' },
+            ]}
+          />
+          <div className="field-help">
+            {settings?.ffmpegAvailable
+              ? 'FFmpeg detected — used automatically for every video.'
+              : 'FFmpeg not found on PATH — using built-in high-bitrate Windows H.264 (25–40 Mbps). Place ffmpeg.exe on PATH or beside this app for exact FFmpeg encoding.'}
+          </div>
+          {settings?.ffmpegCommand && (
+            <>
+              <div className="field-label">FFmpeg settings</div>
+              <div className="path-box">{settings.ffmpegCommand}</div>
+              <div className="card-actions">
+                <Button variant="secondary" icon={<Copy size={15} />} onClick={() => { void copyCommand() }}>Copy command</Button>
+              </div>
+            </>
+          )}
+        </Card>
+
         <Card icon={<Info size={18} />} title="About">
           <dl className="kv">
             <dt>Version</dt>
             <dd>{settings?.version ?? '—'}</dd>
             <dt>Video</dt>
-            <dd>Encoded on this PC with Windows’ built-in H.264 encoder</dd>
+            <dd>{settings?.ffmpegAvailable ? 'FFmpeg H.264 (30 fps, 0 B-frames, 0 dropped frames)' : 'Windows built-in high-bitrate H.264 (30 fps, 0 B-frames)'}</dd>
             <dt>Target masks</dt>
-            <dd>Recorded during every capture, released when you generate them</dd>
+            <dd>Recorded during capture; auto-released only if Target masks is switched on</dd>
             <dt>Previews</dt>
             <dd>Each anomaly outlined in red along its exact pixels and named; dashed box where no mask exists</dd>
           </dl>

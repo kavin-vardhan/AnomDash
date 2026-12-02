@@ -16,10 +16,32 @@ pub struct Stored {
     pub manual_url: String,
     #[serde(default)]
     pub manual_token: String,
+    #[serde(default = "default_true")]
+    pub auto_video: bool,
+    #[serde(default)]
+    pub auto_masks: bool,
+    #[serde(default = "default_true")]
+    pub auto_previews: bool,
+    #[serde(default = "default_format")]
+    pub capture_format: String,
+    #[serde(default = "default_video_encoder")]
+    pub video_encoder: String,
 }
 
 fn default_port() -> u16 {
     8077
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_format() -> String {
+    "jpeg".to_string()
+}
+
+fn default_video_encoder() -> String {
+    "auto".to_string()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -30,6 +52,13 @@ pub struct PublicSettings {
     pub manual_url: String,
     pub manual_token: String,
     pub version: String,
+    pub auto_video: bool,
+    pub auto_masks: bool,
+    pub auto_previews: bool,
+    pub capture_format: String,
+    pub video_encoder: String,
+    pub ffmpeg_available: bool,
+    pub ffmpeg_command: String,
 }
 
 pub struct SettingsStore {
@@ -100,8 +129,21 @@ impl SettingsStore {
                 port: 8077,
                 manual_url: String::new(),
                 manual_token: String::new(),
+                auto_video: true,
+                auto_masks: false,
+                auto_previews: true,
+                capture_format: default_format(),
+                video_encoder: default_video_encoder(),
             });
         let mut dirty = false;
+        if stored.capture_format != "jpeg" && stored.capture_format != "png" {
+            stored.capture_format = default_format();
+            dirty = true;
+        }
+        if stored.video_encoder != "auto" && stored.video_encoder != "lossless" {
+            stored.video_encoder = default_video_encoder();
+            dirty = true;
+        }
         if stored.first_run_ms == 0 {
             stored.first_run_ms = now_ms();
             dirty = true;
@@ -137,12 +179,22 @@ impl SettingsStore {
 
     pub fn public(&self, version: &str) -> PublicSettings {
         let s = self.get();
+        let quality = crate::video::VideoQuality::from_setting(&s.video_encoder);
+        let ffmpeg_available = crate::video::find_ffmpeg().is_some();
+        let ffmpeg_command = crate::video::ffmpeg_command_summary(quality);
         PublicSettings {
             captures_root: s.captures_root,
             port: s.port,
             manual_url: s.manual_url,
             manual_token: s.manual_token,
             version: version.to_string(),
+            auto_video: s.auto_video,
+            auto_masks: s.auto_masks,
+            auto_previews: s.auto_previews,
+            capture_format: s.capture_format,
+            video_encoder: s.video_encoder,
+            ffmpeg_available,
+            ffmpeg_command,
         }
     }
 
@@ -159,6 +211,34 @@ impl SettingsStore {
             let mut s = self.inner.lock().unwrap();
             s.manual_url = url.trim().to_string();
             s.manual_token = token.trim().to_string();
+        }
+        self.save();
+    }
+
+    pub fn set_auto_outputs(&self, video: bool, masks: bool, previews: bool) {
+        {
+            let mut s = self.inner.lock().unwrap();
+            s.auto_video = video;
+            s.auto_masks = masks;
+            s.auto_previews = previews;
+        }
+        self.save();
+    }
+
+    pub fn set_capture_format(&self, format: &str) {
+        let norm = if format.eq_ignore_ascii_case("png") { "png" } else { "jpeg" };
+        {
+            let mut s = self.inner.lock().unwrap();
+            s.capture_format = norm.to_string();
+        }
+        self.save();
+    }
+
+    pub fn set_video_encoder(&self, mode: &str) {
+        let norm = if mode.eq_ignore_ascii_case("lossless") { "lossless" } else { "auto" };
+        {
+            let mut s = self.inner.lock().unwrap();
+            s.video_encoder = norm.to_string();
         }
         self.save();
     }
